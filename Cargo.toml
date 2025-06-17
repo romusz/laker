@@ -8,3 +8,4 @@ iceberg = "0.5"
 iceberg-catalog-rest = "0.5"
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
+chrono = "0.4"
