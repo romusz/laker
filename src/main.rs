@@ -85,10 +85,6 @@ pub enum LoadTestError {
     Service(usize, iceberg::Error),
 }
 
-type TaskResult<T> = Result<Measurement<T>, LoadTestError>;
-type RawOperationFuture<T> = Pin<Box<dyn Future<Output = Result<T, iceberg::Error>> + Send>>;
-type Task<T> = Pin<Box<dyn Future<Output = TaskResult<T>> + Send>>;
-
 fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
     let mut props = HashMap::new();
     for header in headers {
@@ -101,6 +97,10 @@ fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
     println!("Successfully configured catalog for URI: {}", uri);
     Arc::new(RestCatalog::new(config))
 }
+
+type TaskResult<T> = Result<Measurement<T>, LoadTestError>;
+type RawOperationFuture<T> = Pin<Box<dyn Future<Output = Result<T, iceberg::Error>> + Send>>;
+type Task<T> = Box<dyn Future<Output = TaskResult<T>> + Send>;
 
 async fn dispatch_tasks<T, F>(
     num_tasks: usize,
@@ -137,7 +137,7 @@ async fn dispatch_tasks<T, F>(
             }
         };
 
-        let boxed_task: Task<T> = Box::pin(task_for_channel);
+        let boxed_task: Task<T> = Box::new(task_for_channel);
         if tx.send(boxed_task).await.is_err() {
             eprintln!("Error: results processor shut down unexpectedly.");
             break;
@@ -161,7 +161,7 @@ where
 
     loop {
         tokio::select! {
-            Some(task) = rx.recv() => tasks.push(task),
+            Some(task) = rx.recv() => tasks.push(Pin::from(task)),
 
             Some(result) = tasks.next() => {
                 let remaining = total_tasks - tasks_processed - 1;
