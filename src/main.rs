@@ -80,9 +80,9 @@ pub struct Measurement<T> {
 }
 
 #[derive(Debug)]
-pub enum LoadTestError {
+pub enum TaskError<E> {
     Timeout(usize),
-    Service(usize, iceberg::Error),
+    Service(usize, E),
 }
 
 fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
@@ -98,19 +98,20 @@ fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
     Arc::new(RestCatalog::new(config))
 }
 
-type TaskResult<T> = Result<Measurement<T>, LoadTestError>;
-type RawOperationFuture<T> = Pin<Box<dyn Future<Output = Result<T, iceberg::Error>> + Send>>;
-type Task<T> = Box<dyn Future<Output = TaskResult<T>> + Send>;
+type TaskResult<T, E> = Result<Measurement<T>, TaskError<E>>;
+type Operation<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
+type Task<T, E> = Box<dyn Future<Output = TaskResult<T, E>> + Send>;
 
-async fn dispatch_tasks<T, F>(
+async fn dispatch_tasks<T, E, F>(
     num_tasks: usize,
     interval_between_tasks: Duration,
     task_timeout: Duration,
     operation_factory: F,
-    tx: mpsc::Sender<Task<T>>,
+    tx: mpsc::Sender<Task<T, E>>,
 ) where
     T: fmt::Debug + Send + 'static,
-    F: Fn(usize) -> RawOperationFuture<T> + Send + Sync + 'static,
+    E: fmt::Debug + Send + 'static,
+    F: Fn(usize) -> Operation<T, E> + Send + Sync + 'static,
 {
     let rps = 1000.0 / interval_between_tasks.as_millis() as f64;
     println!(
@@ -132,12 +133,12 @@ async fn dispatch_tasks<T, F>(
                     duration,
                     result: data,
                 }),
-                Ok(Err(service_error)) => Err(LoadTestError::Service(id, service_error)),
-                Err(_) => Err(LoadTestError::Timeout(id)),
+                Ok(Err(service_error)) => Err(TaskError::Service(id, service_error)),
+                Err(_) => Err(TaskError::Timeout(id)),
             }
         };
 
-        let boxed_task: Task<T> = Box::new(task_for_channel);
+        let boxed_task: Task<T, E> = Box::new(task_for_channel);
         if tx.send(boxed_task).await.is_err() {
             eprintln!("Error: results processor shut down unexpectedly.");
             break;
@@ -146,12 +147,13 @@ async fn dispatch_tasks<T, F>(
     }
 }
 
-async fn process_results<T>(
-    mut rx: mpsc::Receiver<Task<T>>,
+async fn process_results<T, E>(
+    mut rx: mpsc::Receiver<Task<T, E>>,
     total_tasks: usize,
 ) -> Vec<Measurement<T>>
 where
     T: fmt::Debug,
+    E: fmt::Debug,
 {
     let mut tasks = FuturesUnordered::new();
     let mut successful_measurements = Vec::new();
@@ -176,8 +178,8 @@ where
                         );
                         successful_measurements.push(measurement);
                     }
-                    Err(LoadTestError::Service(id, e)) => println!("❌ [SERVICE ERROR] Request: {:<4} {}", id, e),
-                    Err(LoadTestError::Timeout(id)) => println!("⏰ [TIMEOUT] Request: {:<4}", id),
+                    Err(TaskError::Service(id, e)) => println!("❌ [SERVICE ERROR] Request: {:<4} {:?}", id, e),
+                    Err(TaskError::Timeout(id)) => println!("⏰ [TIMEOUT] Request: {:<4}", id),
                 }
             },
             else => break,
@@ -251,7 +253,7 @@ async fn main() {
         Box::pin(async move {
             let result = catalog_clone.list_namespaces(None).await;
             result
-        }) as RawOperationFuture<Vec<iceberg::NamespaceIdent>>
+        }) as Operation<Vec<iceberg::NamespaceIdent>, iceberg::Error>
     };
 
     let (tx, rx) = mpsc::channel(args.tasks);
