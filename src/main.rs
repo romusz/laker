@@ -1,12 +1,11 @@
 use clap::Parser;
+use futures::future::BoxFuture;
 use futures::{StreamExt, stream::FuturesUnordered};
 use iceberg::Catalog;
 use iceberg_catalog_rest::{RestCatalog, RestCatalogConfig};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,19 +18,19 @@ use tokio::time::timeout;
 struct Args {
     /// Total number of tasks (API calls) to dispatch
     #[arg(short, long, default_value_t = 100)]
-    tasks: usize,
+    num_tasks: usize,
 
     /// Interval between dispatched tasks, in milliseconds
     #[arg(short, long, default_value_t = 10)]
     interval: u64,
 
     /// Timeout for each individual task, in seconds
-    #[arg(short, long, default_value_t = 15)]
+    #[arg(short, long, default_value_t = 65)]
     timeout: u64,
 
     /// Add a custom HTTP header, e.g., 'X-Custom-Header:value'
-    #[arg(short = 'H', long)]
-    header: Vec<HeaderPair>,
+    #[arg(short = 'H', long = "header")]
+    headers: Vec<HeaderPair>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -94,13 +93,13 @@ fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
         .uri(uri.into())
         .props(props)
         .build();
-    println!("Successfully configured catalog for URI: {}", uri);
+    println!("Catalog URI: {}", uri);
     Arc::new(RestCatalog::new(config))
 }
 
 type TaskResult<T, E> = Result<Measurement<T>, TaskError<E>>;
-type Operation<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
-type Task<T, E> = Box<dyn Future<Output = TaskResult<T, E>> + Send>;
+type Operation<T, E> = BoxFuture<'static, Result<T, E>>;
+type Task<T, E> = BoxFuture<'static, TaskResult<T, E>>;
 
 async fn dispatch_tasks<T, E, F>(
     num_tasks: usize,
@@ -115,30 +114,30 @@ async fn dispatch_tasks<T, E, F>(
 {
     let rps = 1000.0 / interval_between_tasks.as_millis() as f64;
     println!(
-        "\nStarting load test: dispatching {} tasks with {:?} interval (~{:.1} RPS)...",
-        num_tasks, interval_between_tasks, rps
+        "\n--- Dispatching {} tasks with {:?} interval ({:.1} RPS) and {:?} timeout ---",
+        num_tasks, interval_between_tasks, rps, task_timeout
     );
 
-    for id in 0..num_tasks {
+    for id in 1..=num_tasks {
         let inner_operation_future = operation_factory(id);
 
         let task_for_channel = async move {
             let start = Instant::now(); // Start the timer
-            let result = inner_operation_future.await;
+            let timed = timeout(task_timeout, inner_operation_future).await;
             let duration = start.elapsed();
 
-            match timeout(task_timeout, async { result }).await {
-                Ok(Ok(data)) => Ok(Measurement {
+            match timed {
+                Ok(Ok(result)) => Ok(Measurement {
                     id,
                     duration,
-                    result: data,
+                    result,
                 }),
                 Ok(Err(service_error)) => Err(TaskError::Service(id, service_error)),
                 Err(_) => Err(TaskError::Timeout(id)),
             }
         };
 
-        let boxed_task: Task<T, E> = Box::new(task_for_channel);
+        let boxed_task: Task<T, E> = Box::pin(task_for_channel);
         if tx.send(boxed_task).await.is_err() {
             eprintln!("Error: results processor shut down unexpectedly.");
             break;
@@ -157,38 +156,32 @@ where
 {
     let mut tasks = FuturesUnordered::new();
     let mut successful_measurements = Vec::new();
-    let mut tasks_processed = 0;
+    let mut tasks_remaining = total_tasks;
 
-    println!("\n--- Live Test Results (Completion Order) ---");
+    println!("\n--- Live test results ---");
 
     loop {
         tokio::select! {
-            Some(task) = rx.recv() => tasks.push(Pin::from(task)),
+            Some(task) = rx.recv() => tasks.push(task),
 
             Some(result) = tasks.next() => {
-                let remaining = total_tasks - tasks_processed - 1;
-                print!("[Remaining: {:>3}] ", remaining);
-                tasks_processed += 1;
-
+                tasks_remaining -= 1;
                 match result {
                     Ok(measurement) => {
                         println!(
-                            "✅ [SUCCESS] Request: {:<4} Latency: {:>8.2?}, Result: {:?}",
-                            measurement.id, measurement.duration, measurement.result
+                            "[SUCCESS] Request: {:>5}\tLatency: {:>8.2?}\tResult: {:?}\tRemaining: {:>5}",
+                            measurement.id, measurement.duration, measurement.result, tasks_remaining
                         );
                         successful_measurements.push(measurement);
                     }
-                    Err(TaskError::Service(id, e)) => println!("❌ [SERVICE ERROR] Request: {:<4} {:?}", id, e),
-                    Err(TaskError::Timeout(id)) => println!("⏰ [TIMEOUT] Request: {:<4}", id),
+                    Err(TaskError::Service(id, e)) => println!("[ERROR]   Request: {:>5}\tRemaining: {:>5}\tError: {:?}", id, tasks_remaining, e),
+                    Err(TaskError::Timeout(id)) => println!("[TIMEOUT] Request: {:>5}\tRemaining: {:>5}", id, tasks_remaining),
                 }
             },
             else => break,
         }
     }
-    println!(
-        "------------------------------------------\nAll {} tasks have concluded.",
-        total_tasks
-    );
+    println!("--- {} tasks are done ---", total_tasks);
     successful_measurements
 }
 
@@ -203,7 +196,7 @@ async fn report_final_statistics<T>(
             if !measurements.is_empty() {
                 let success_ratio = measurements.len() as f64 / total_tasks as f64;
                 println!(
-                    "\n--- Final Statistics for {} Successful Calls ({:.2}%) ---",
+                    "\n--- Final statistics for {} successful calls ({:.2}%) ---",
                     measurements.len(),
                     success_ratio * 100.0
                 );
@@ -246,42 +239,27 @@ async fn report_final_statistics<T>(
 async fn main() {
     const REST_URI: &str = "https://lakehouse-gateway.us1.staging.dog/internal/catalog";
     let args = Args::parse();
-    let catalog = create_catalog(REST_URI, args.header);
+    let catalog = create_catalog(REST_URI, args.headers);
 
-    let operation_factory = move |id: usize| {
+    let operation = move |_: usize| -> Operation<_, _> {
         let catalog_clone = Arc::clone(&catalog);
-        Box::pin(async move {
-            let result = catalog_clone.list_namespaces(None).await;
-            result
-        }) as Operation<Vec<iceberg::NamespaceIdent>, iceberg::Error>
+        Box::pin(async move { catalog_clone.list_namespaces(None).await.map(|l| l.len()) })
     };
 
-    let (tx, rx) = mpsc::channel(args.tasks);
-    let processor_handle = tokio::spawn(process_results(rx, args.tasks));
+    let (tx, rx) = mpsc::channel(args.num_tasks);
+    let measurements = tokio::spawn(process_results(rx, args.num_tasks));
 
     let dispatch_interval = Duration::from_millis(args.interval);
     let task_timeout = Duration::from_secs(args.timeout);
 
     dispatch_tasks(
-        args.tasks,
+        args.num_tasks,
         dispatch_interval,
         task_timeout,
-        operation_factory,
+        operation,
         tx,
     )
     .await;
 
-    report_final_statistics(processor_handle, args.tasks).await;
-}
-
-struct HumanDuration(Duration);
-impl std::fmt::Display for HumanDuration {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let secs = self.0.as_secs();
-        if secs >= 1 {
-            write!(f, "{}s", secs)
-        } else {
-            write!(f, "{}ms", self.0.as_millis())
-        }
-    }
+    report_final_statistics(measurements, args.num_tasks).await;
 }
