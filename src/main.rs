@@ -14,6 +14,26 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    /// Total number of tasks (API calls) to dispatch
+    #[arg(short, long, default_value_t = 100)]
+    tasks: usize,
+
+    /// Interval between dispatched tasks, in milliseconds
+    #[arg(short, long, default_value_t = 10)]
+    interval: u64,
+
+    /// Timeout for each individual task, in seconds
+    #[arg(short, long, default_value_t = 15)]
+    timeout: u64,
+
+    /// Add a custom HTTP header, e.g., 'X-Custom-Header:value'
+    #[arg(short = 'H', long)]
+    header: Vec<HeaderPair>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum HeaderParseError {
     InvalidFormat,
@@ -39,7 +59,6 @@ pub struct HeaderPair {
 
 impl FromStr for HeaderPair {
     type Err = HeaderParseError;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let parts: Vec<&str> = s.splitn(2, ':').collect();
         if parts.len() == 2 {
@@ -53,24 +72,11 @@ impl FromStr for HeaderPair {
     }
 }
 
-#[derive(Parser, Debug)]
-#[command(version, about, long_about = None)]
-struct Args {
-    #[arg(short, long, default_value_t = 100)]
-    calls: usize,
-    #[arg(short, long, default_value_t = 10)]
-    interval: u64,
-    #[arg(short, long, default_value_t = 65)]
-    timeout: u64,
-    #[arg(short = 'H', long)]
-    header: Vec<HeaderPair>,
-}
-
-#[derive(Debug, Copy, Clone)]
-pub struct Measurement {
+#[derive(Debug)]
+pub struct Measurement<T> {
     pub id: usize,
     pub duration: Duration,
-    pub result_count: usize,
+    pub result: T,
 }
 
 #[derive(Debug)]
@@ -79,8 +85,9 @@ pub enum LoadTestError {
     Service(usize, iceberg::Error),
 }
 
-type TaskResult = Result<Measurement, LoadTestError>;
-type Task = Pin<Box<dyn Future<Output = TaskResult> + Send>>;
+type TaskResult<T> = Result<Measurement<T>, LoadTestError>;
+type RawOperationFuture<T> = Pin<Box<dyn Future<Output = Result<T, iceberg::Error>> + Send>>;
+type Task<T> = Pin<Box<dyn Future<Output = TaskResult<T>> + Send>>;
 
 fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
     let mut props = HashMap::new();
@@ -95,53 +102,57 @@ fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
     Arc::new(RestCatalog::new(config))
 }
 
-async fn dispatch_tasks(
-    num_calls: usize,
-    interval: Duration,
-    call_timeout: Duration,
-    catalog: Arc<RestCatalog>,
-    tx: mpsc::Sender<Task>,
-) {
-    let rps = 1000.0 / interval.as_millis() as f64;
+async fn dispatch_tasks<T, F>(
+    num_tasks: usize,
+    interval_between_tasks: Duration,
+    task_timeout: Duration,
+    operation_factory: F,
+    tx: mpsc::Sender<Task<T>>,
+) where
+    T: fmt::Debug + Send + 'static,
+    F: Fn(usize) -> RawOperationFuture<T> + Send + Sync + 'static,
+{
+    let rps = 1000.0 / interval_between_tasks.as_millis() as f64;
     println!(
-        "\nStarting load test: dispatching {} calls with {:?} interval (~{:.1} RPS)...",
-        num_calls, interval, rps
+        "\nStarting load test: dispatching {} tasks with {:?} interval (~{:.1} RPS)...",
+        num_tasks, interval_between_tasks, rps
     );
 
-    // Use the loop counter as the task ID
-    for id in 0..num_calls {
-        let catalog_clone = Arc::clone(&catalog);
+    for id in 0..num_tasks {
+        let inner_operation_future = operation_factory(id);
 
-        let task = async move {
-            let inner_task = async move {
-                let start = Instant::now();
-                let result = catalog_clone.list_namespaces(None).await;
-                let duration = start.elapsed();
-                // Pass the id into the Measurement struct
-                result.map(|namespaces| Measurement {
+        let task_for_channel = async move {
+            let start = Instant::now(); // Start the timer
+            let result = inner_operation_future.await;
+            let duration = start.elapsed();
+
+            match timeout(task_timeout, async { result }).await {
+                Ok(Ok(data)) => Ok(Measurement {
                     id,
                     duration,
-                    result_count: namespaces.len(),
-                })
-            };
-
-            match timeout(call_timeout, inner_task).await {
-                Ok(Ok(measurement)) => Ok(measurement),
+                    result: data,
+                }),
                 Ok(Err(service_error)) => Err(LoadTestError::Service(id, service_error)),
                 Err(_) => Err(LoadTestError::Timeout(id)),
             }
         };
 
-        let boxed_task: Task = Box::pin(task);
+        let boxed_task: Task<T> = Box::pin(task_for_channel);
         if tx.send(boxed_task).await.is_err() {
             eprintln!("Error: results processor shut down unexpectedly.");
             break;
         }
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(interval_between_tasks).await;
     }
 }
 
-async fn process_results(mut rx: mpsc::Receiver<Task>, total_tasks: usize) -> Vec<Measurement> {
+async fn process_results<T>(
+    mut rx: mpsc::Receiver<Task<T>>,
+    total_tasks: usize,
+) -> Vec<Measurement<T>>
+where
+    T: fmt::Debug,
+{
     let mut tasks = FuturesUnordered::new();
     let mut successful_measurements = Vec::new();
     let mut tasks_processed = 0;
@@ -159,15 +170,14 @@ async fn process_results(mut rx: mpsc::Receiver<Task>, total_tasks: usize) -> Ve
 
                 match result {
                     Ok(measurement) => {
-                        // Print the task ID to see which request finished.
                         println!(
-                            "[SUCCESS] Request: {:<4} Latency: {:>8.2?}, Result count: {}",
-                            measurement.id, measurement.duration, measurement.result_count
+                            "✅ [SUCCESS] Request: {:<4} Latency: {:>8.2?}, Result: {:?}",
+                            measurement.id, measurement.duration, measurement.result
                         );
                         successful_measurements.push(measurement);
                     }
-                    Err(LoadTestError::Service(id, e)) => println!("[SERVICE ERROR] Request: {:<4} {}", id, e),
-                    Err(LoadTestError::Timeout(id)) => println!("[TIMEOUT] Request: {:<4}", id),
+                    Err(LoadTestError::Service(id, e)) => println!("❌ [SERVICE ERROR] Request: {:<4} {}", id, e),
+                    Err(LoadTestError::Timeout(id)) => println!("⏰ [TIMEOUT] Request: {:<4}", id),
                 }
             },
             else => break,
@@ -180,10 +190,12 @@ async fn process_results(mut rx: mpsc::Receiver<Task>, total_tasks: usize) -> Ve
     successful_measurements
 }
 
-async fn report_final_statistics(
-    processor_handle: JoinHandle<Vec<Measurement>>,
+async fn report_final_statistics<T>(
+    processor_handle: JoinHandle<Vec<Measurement<T>>>,
     total_tasks: usize,
-) {
+) where
+    T: fmt::Debug,
+{
     match processor_handle.await {
         Ok(measurements) => {
             if !measurements.is_empty() {
@@ -193,6 +205,7 @@ async fn report_final_statistics(
                     measurements.len(),
                     success_ratio * 100.0
                 );
+
                 let mut latencies: Vec<Duration> =
                     measurements.iter().map(|m| m.duration).collect();
                 latencies.sort();
@@ -232,10 +245,41 @@ async fn main() {
     const REST_URI: &str = "https://lakehouse-gateway.us1.staging.dog/internal/catalog";
     let args = Args::parse();
     let catalog = create_catalog(REST_URI, args.header);
-    let (tx, rx) = mpsc::channel(args.calls);
-    let processor_handle = tokio::spawn(process_results(rx, args.calls));
+
+    let operation_factory = move |id: usize| {
+        let catalog_clone = Arc::clone(&catalog);
+        Box::pin(async move {
+            let result = catalog_clone.list_namespaces(None).await;
+            result
+        }) as RawOperationFuture<Vec<iceberg::NamespaceIdent>>
+    };
+
+    let (tx, rx) = mpsc::channel(args.tasks);
+    let processor_handle = tokio::spawn(process_results(rx, args.tasks));
+
     let dispatch_interval = Duration::from_millis(args.interval);
-    let call_timeout = Duration::from_secs(args.timeout);
-    dispatch_tasks(args.calls, dispatch_interval, call_timeout, catalog, tx).await;
-    report_final_statistics(processor_handle, args.calls).await;
+    let task_timeout = Duration::from_secs(args.timeout);
+
+    dispatch_tasks(
+        args.tasks,
+        dispatch_interval,
+        task_timeout,
+        operation_factory,
+        tx,
+    )
+    .await;
+
+    report_final_statistics(processor_handle, args.tasks).await;
+}
+
+struct HumanDuration(Duration);
+impl std::fmt::Display for HumanDuration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = self.0.as_secs();
+        if secs >= 1 {
+            write!(f, "{}s", secs)
+        } else {
+            write!(f, "{}ms", self.0.as_millis())
+        }
+    }
 }
