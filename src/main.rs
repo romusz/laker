@@ -1,5 +1,6 @@
 use clap::Parser;
 use futures::future::BoxFuture;
+use futures::{FutureExt, TryFutureExt};
 use futures::{StreamExt, stream::FuturesUnordered};
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogConfig};
@@ -16,19 +17,19 @@ use tokio::time::timeout;
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    /// Total number of tasks (API calls) to dispatch
+    // Total number of tasks (API calls) to dispatch
     #[arg(short, long, default_value_t = 100)]
     num_tasks: usize,
 
-    /// Interval between dispatched tasks, in milliseconds
+    // Interval between dispatched tasks, in milliseconds
     #[arg(short, long, default_value_t = 10)]
     interval: u64,
 
-    /// Timeout for each individual task, in seconds
+    // Timeout for each individual task, in seconds
     #[arg(short, long, default_value_t = 65)]
     timeout: u64,
 
-    /// Add a custom HTTP header, e.g., 'X-Custom-Header:value'
+    // Add a custom HTTP header, e.g., 'X-Custom-Header:value'
     #[arg(short = 'H', long = "header")]
     headers: Vec<HeaderPair>,
 }
@@ -84,22 +85,12 @@ pub enum TaskError<E> {
     Service(usize, E),
 }
 
-fn create_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
-    let mut props = HashMap::new();
-    for header in headers {
-        props.insert(header.key, header.value);
-    }
-    let config = RestCatalogConfig::builder()
-        .uri(uri.into())
-        .props(props)
-        .build();
-    println!("Catalog URI: {}", uri);
-    Arc::new(RestCatalog::new(config))
-}
-
 type TaskResult<T, E> = Result<Measurement<T>, TaskError<E>>;
 type Operation<T, E> = BoxFuture<'static, Result<T, E>>;
 type Task<T, E> = BoxFuture<'static, TaskResult<T, E>>;
+
+pub trait OperationFn<T, E>: Fn(usize) -> Operation<T, E> + Send + Sync + 'static {}
+impl<T, E, F> OperationFn<T, E> for F where F: Fn(usize) -> Operation<T, E> + Send + Sync + 'static {}
 
 async fn dispatch_tasks<T, E, F>(
     num_tasks: usize,
@@ -110,7 +101,7 @@ async fn dispatch_tasks<T, E, F>(
 ) where
     T: fmt::Debug + Send + 'static,
     E: fmt::Debug + Send + 'static,
-    F: Fn(usize) -> Operation<T, E> + Send + Sync + 'static,
+    F: OperationFn<T, E>,
 {
     let rps = 1000.0 / interval_between_tasks.as_millis() as f64;
     println!(
@@ -235,47 +226,84 @@ async fn report_final_statistics<T>(
     }
 }
 
+fn new_iceberg_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
+    let mut props = HashMap::new();
+    for header in headers {
+        props.insert(header.key, header.value);
+    }
+    let config = RestCatalogConfig::builder()
+        .uri(uri.into())
+        .props(props)
+        .build();
+    println!("Catalog URI: {}", uri);
+    Arc::new(RestCatalog::new(config))
+}
+
+fn iceberg_list_namespaces(
+    catalog: Arc<RestCatalog>,
+    parent: Option<Arc<NamespaceIdent>>,
+) -> impl OperationFn<usize, iceberg::Error> {
+    move |_| {
+        let catalog = Arc::clone(&catalog);
+        let parent = parent.clone();
+        Box::pin(async move {
+            catalog
+                .list_namespaces(parent.as_deref())
+                .await
+                .map(|l| l.len())
+        })
+    }
+}
+
+fn iceberg_list_tables(
+    catalog: Arc<RestCatalog>,
+    namespace: Arc<NamespaceIdent>,
+) -> impl OperationFn<Vec<String>, iceberg::Error> {
+    move |_| {
+        let catalog = Arc::clone(&catalog);
+        let namespace = Arc::clone(&namespace);
+        Box::pin(async move {
+            catalog
+                .list_tables(&namespace)
+                .await
+                .map(|tables| tables.into_iter().map(|t| t.name).collect::<Vec<String>>())
+        })
+    }
+}
+
+fn iceberg_load_table(
+    catalog: Arc<RestCatalog>,
+    table_ident: Arc<TableIdent>,
+) -> impl OperationFn<Option<u64>, iceberg::Error> {
+    move |_| {
+        let catalog = Arc::clone(&catalog);
+        let table_ident = Arc::clone(&table_ident);
+        Box::pin(async move {
+            catalog.load_table(&table_ident).await.map(|table| {
+                table
+                    .metadata()
+                    .current_snapshot()
+                    .and_then(|s| s.summary().additional_properties.get("total-files-size"))
+                    .and_then(|v| v.parse().ok())
+            })
+        })
+    }
+}
+
 #[tokio::main]
 async fn main() {
     const REST_URI: &str = "https://lakehouse-gateway.us1.staging.dog/internal/catalog";
     let args = Args::parse();
-    let catalog = create_catalog(REST_URI, args.headers);
+    let catalog = new_iceberg_catalog(REST_URI, args.headers);
 
-    let catalog1 = Arc::clone(&catalog);
-    let operation1 = move |_: usize| -> Operation<_, _> {
-        let catalog_clone = Arc::clone(&catalog1);
-        Box::pin(async move { catalog_clone.list_namespaces(None).await.map(|l| l.len()) })
-    };
-
-    let catalog2 = Arc::clone(&catalog);
-    let operation2 = move |_: usize| -> Operation<_, _> {
-        let catalog_clone = Arc::clone(&catalog2);
-        Box::pin(async move {
-            catalog_clone
-                .list_tables(&NamespaceIdent::new("dna".into()))
-                .await
-                .map(|tables| tables.into_iter().map(|t| t.name).collect::<Vec<String>>())
-        })
-    };
-
-    let operation3 = move |_: usize| -> Operation<_, _> {
-        let catalog_clone = Arc::clone(&catalog);
-        Box::pin(async move {
-            catalog_clone
-                .load_table(&TableIdent::new(
-                    NamespaceIdent::new("dna".into()),
-                    "census_inverted".into(),
-                ))
-                .await
-                .map(|table| {
-                    table
-                        .metadata()
-                        .current_snapshot()
-                        .and_then(|s| s.summary().additional_properties.get("total-files-size"))
-                        .cloned()
-                })
-        })
-    };
+    let dna_ns = Arc::new(NamespaceIdent::new("dna".into()));
+    let operation1 = iceberg_list_namespaces(Arc::clone(&catalog), Some(dna_ns.clone()));
+    let operation2 = iceberg_list_tables(Arc::clone(&catalog), dna_ns.clone());
+    let census_table = Arc::new(TableIdent::new(
+        dna_ns.as_ref().clone(),
+        "census_inverted".into(),
+    ));
+    let operation3 = iceberg_load_table(Arc::clone(&catalog), census_table.clone());
 
     let (tx, rx) = mpsc::channel(args.num_tasks);
     let measurements = tokio::spawn(process_results(rx, args.num_tasks));
