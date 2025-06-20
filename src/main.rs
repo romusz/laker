@@ -1,7 +1,7 @@
 use clap::Parser;
 use futures::future::BoxFuture;
 use futures::{StreamExt, stream::FuturesUnordered};
-use iceberg::Catalog;
+use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogConfig};
 use std::collections::HashMap;
 use std::error::Error;
@@ -241,9 +241,40 @@ async fn main() {
     let args = Args::parse();
     let catalog = create_catalog(REST_URI, args.headers);
 
-    let operation = move |_: usize| -> Operation<_, _> {
-        let catalog_clone = Arc::clone(&catalog);
+    let catalog1 = Arc::clone(&catalog);
+    let operation1 = move |_: usize| -> Operation<_, _> {
+        let catalog_clone = Arc::clone(&catalog1);
         Box::pin(async move { catalog_clone.list_namespaces(None).await.map(|l| l.len()) })
+    };
+
+    let catalog2 = Arc::clone(&catalog);
+    let operation2 = move |_: usize| -> Operation<_, _> {
+        let catalog_clone = Arc::clone(&catalog2);
+        Box::pin(async move {
+            catalog_clone
+                .list_tables(&NamespaceIdent::new("dna".into()))
+                .await
+                .map(|tables| tables.into_iter().map(|t| t.name).collect::<Vec<String>>())
+        })
+    };
+
+    let operation3 = move |_: usize| -> Operation<_, _> {
+        let catalog_clone = Arc::clone(&catalog);
+        Box::pin(async move {
+            catalog_clone
+                .load_table(&TableIdent::new(
+                    NamespaceIdent::new("dna".into()),
+                    "census_inverted".into(),
+                ))
+                .await
+                .map(|table| {
+                    table
+                        .metadata()
+                        .current_snapshot()
+                        .and_then(|s| s.summary().additional_properties.get("total-files-size"))
+                        .cloned()
+                })
+        })
     };
 
     let (tx, rx) = mpsc::channel(args.num_tasks);
@@ -256,7 +287,7 @@ async fn main() {
         args.num_tasks,
         dispatch_interval,
         task_timeout,
-        operation,
+        operation3,
         tx,
     )
     .await;
