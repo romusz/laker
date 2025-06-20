@@ -96,7 +96,7 @@ async fn dispatch_tasks<T, E, F>(
     num_tasks: usize,
     interval_between_tasks: Duration,
     task_timeout: Duration,
-    operation_factory: F,
+    operation_fn: F,
     tx: mpsc::Sender<Task<T, E>>,
 ) where
     T: fmt::Debug + Send + 'static,
@@ -110,14 +110,14 @@ async fn dispatch_tasks<T, E, F>(
     );
 
     for id in 1..=num_tasks {
-        let inner_operation_future = operation_factory(id);
+        let operation_fut = operation_fn(id);
 
         let task_for_channel = async move {
-            let start = Instant::now(); // Start the timer
-            let timed = timeout(task_timeout, inner_operation_future).await;
+            let start = Instant::now();
+            let timed_fut = timeout(task_timeout, operation_fut).await;
             let duration = start.elapsed();
 
-            match timed {
+            match timed_fut {
                 Ok(Ok(result)) => Ok(Measurement {
                     id,
                     duration,
@@ -165,8 +165,18 @@ where
                         );
                         successful_measurements.push(measurement);
                     }
-                    Err(TaskError::Service(id, e)) => println!("[ERROR]   Request: {:>5}\tRemaining: {:>5}\tError: {:?}", id, tasks_remaining, e),
-                    Err(TaskError::Timeout(id)) => println!("[TIMEOUT] Request: {:>5}\tRemaining: {:>5}", id, tasks_remaining),
+                    Err(TaskError::Service(id, e)) => {
+                        println!(
+                            "[ERROR]   Request: {:>5}\tRemaining: {:>5}\tError: {:?}",
+                            id, tasks_remaining, e
+                        );
+                    }
+                    Err(TaskError::Timeout(id)) => {
+                        println!(
+                            "[TIMEOUT] Request: {:>5}\tRemaining: {:>5}",
+                            id, tasks_remaining
+                        );
+                    }
                 }
             },
             else => break,
