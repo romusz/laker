@@ -14,6 +14,30 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+/// Defines an OperationFn factory function.
+/// - `$fn_name`: the function name to generate.
+/// - `($($arg:ident : $arg_ty:ty),*)`: the list of arguments (each must be `Clone`-able).
+/// - `$ret_ty`: the success output type of the operation.
+/// - `$err_ty`: the error output type of the operation.
+/// - `$body`: an async block body that returns `Result<$ret_ty, iceberg::Error>`.
+macro_rules! define_operation {
+    (
+        $fn_name:ident,
+        ($($arg:ident : $arg_ty:ty),*),
+        $ret_ty:ty,
+        $err_ty:ty,
+        $body:block
+    ) => {
+        fn $fn_name($($arg: $arg_ty),*) -> impl OperationFn<$ret_ty, $err_ty> {
+            move |_| {
+                $(let $arg = $arg.clone(); )*
+                async move $body
+                .boxed()
+            }
+        }
+    };
+}
+
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
@@ -249,56 +273,40 @@ fn new_iceberg_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> 
     Arc::new(RestCatalog::new(config))
 }
 
-fn iceberg_list_namespaces(
-    catalog: Arc<RestCatalog>,
-    parent: Option<Arc<NamespaceIdent>>,
-) -> impl OperationFn<usize, iceberg::Error> {
-    move |_| {
-        let catalog = Arc::clone(&catalog);
-        let parent = parent.clone();
-        async move {
-            let namespaces = catalog.list_namespaces(parent.as_deref()).await?;
-            Ok(namespaces.len())
-        }
-        .boxed()
+define_operation!(
+    iceberg_list_namespaces,
+    (catalog: Arc<RestCatalog>, parent: Option<Arc<NamespaceIdent>>),
+    usize, iceberg::Error,
+    {
+        let list = catalog.list_namespaces(parent.as_deref()).await?;
+        Ok(list.len())
     }
-}
+);
 
-fn iceberg_list_tables(
-    catalog: Arc<RestCatalog>,
-    namespace: Arc<NamespaceIdent>,
-) -> impl OperationFn<Vec<String>, iceberg::Error> {
-    move |_| {
-        let catalog = Arc::clone(&catalog);
-        let namespace = Arc::clone(&namespace);
-        async move {
-            let tables = catalog.list_tables(&namespace).await?;
-            let result = tables.into_iter().map(|t| t.name).collect();
-            Ok(result)
-        }
-        .boxed()
+define_operation!(
+    iceberg_list_tables,
+    (catalog: Arc<RestCatalog>, namespace: Arc<NamespaceIdent>),
+    Vec<String>, iceberg::Error,
+    {
+        let tables = catalog.list_tables(&namespace).await?;
+        Ok(tables.into_iter().map(|t| t.name).collect())
     }
-}
+);
 
-fn iceberg_load_table(
-    catalog: Arc<RestCatalog>,
-    table_ident: Arc<TableIdent>,
-) -> impl OperationFn<Option<u64>, iceberg::Error> {
-    move |_| {
-        let client = catalog.clone();
-        let tbl_id = table_ident.clone();
-        async move {
-            let table = client.load_table(&tbl_id).await?;
-            let result = table
-                .metadata()
-                .current_snapshot()
-                .and_then(|s| s.summary().additional_properties.get("total-files-size"))
-                .and_then(|v| v.parse().ok());
-            Ok(result)
-        }
-        .boxed()
+define_operation!(
+    iceberg_load_table,
+    (catalog: Arc<RestCatalog>, table_ident: Arc<TableIdent>),
+    Option<u64>, iceberg::Error,
+    {
+        let table = catalog.load_table(&*table_ident).await?;
+        let result = table
+            .metadata()
+            .current_snapshot()
+            .and_then(|s| s.summary().additional_properties.get("total-files-size"))
+            .and_then(|v| v.parse().ok());
+        Ok(result)
     }
-}
+);
 
 #[tokio::main]
 async fn main() {
