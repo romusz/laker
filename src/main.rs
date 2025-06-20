@@ -1,6 +1,6 @@
 use clap::Parser;
+use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::{FutureExt, TryFutureExt};
 use futures::{StreamExt, stream::FuturesUnordered};
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogConfig};
@@ -246,12 +246,11 @@ fn iceberg_list_namespaces(
     move |_| {
         let catalog = Arc::clone(&catalog);
         let parent = parent.clone();
-        Box::pin(async move {
-            catalog
-                .list_namespaces(parent.as_deref())
-                .await
-                .map(|l| l.len())
-        })
+        async move {
+            let namespaces = catalog.list_namespaces(parent.as_deref()).await?;
+            Ok(namespaces.len())
+        }
+        .boxed()
     }
 }
 
@@ -262,12 +261,12 @@ fn iceberg_list_tables(
     move |_| {
         let catalog = Arc::clone(&catalog);
         let namespace = Arc::clone(&namespace);
-        Box::pin(async move {
-            catalog
-                .list_tables(&namespace)
-                .await
-                .map(|tables| tables.into_iter().map(|t| t.name).collect::<Vec<String>>())
-        })
+        async move {
+            let tables = catalog.list_tables(&namespace).await?;
+            let result = tables.into_iter().map(|t| t.name).collect();
+            Ok(result)
+        }
+        .boxed()
     }
 }
 
@@ -276,17 +275,18 @@ fn iceberg_load_table(
     table_ident: Arc<TableIdent>,
 ) -> impl OperationFn<Option<u64>, iceberg::Error> {
     move |_| {
-        let catalog = Arc::clone(&catalog);
-        let table_ident = Arc::clone(&table_ident);
-        Box::pin(async move {
-            catalog.load_table(&table_ident).await.map(|table| {
-                table
-                    .metadata()
-                    .current_snapshot()
-                    .and_then(|s| s.summary().additional_properties.get("total-files-size"))
-                    .and_then(|v| v.parse().ok())
-            })
-        })
+        let client = catalog.clone();
+        let tbl_id = table_ident.clone();
+        async move {
+            let table = client.load_table(&tbl_id).await?;
+            let result = table
+                .metadata()
+                .current_snapshot()
+                .and_then(|s| s.summary().additional_properties.get("total-files-size"))
+                .and_then(|v| v.parse().ok());
+            Ok(result)
+        }
+        .boxed()
     }
 }
 
