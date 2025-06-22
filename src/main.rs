@@ -14,25 +14,19 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-/// Defines an OperationFn factory function.
-/// - `$fn_name`: the function name to generate.
-/// - `($($arg:ident : $arg_ty:ty),*)`: the list of arguments (each must be `Clone`-able).
-/// - `$ret_ty`: the success output type of the operation.
-/// - `$err_ty`: the error output type of the operation.
-/// - `$body`: an async block body that returns `Result<$ret_ty, iceberg::Error>`.
-macro_rules! define_operation {
+/// Builds an OperationFn closure from an async fn.
+/// - `$async_fn`: the async fn to call.
+/// - `($($arg:ident),*)`: the arguments to capture (each must be `Clone`)
+macro_rules! make_op {
     (
-        $fn_name:ident,
-        ($($arg:ident : $arg_ty:ty),*),
-        $ret_ty:ty,
-        $err_ty:ty,
-        $body:block
+        $async_fn:path,
+        ($($arg:ident),*)
     ) => {
-        fn $fn_name($($arg: $arg_ty),*) -> impl OperationFn<$ret_ty, $err_ty> {
-            move |_| {
+        {
+            $(let $arg = $arg.clone(); )*
+            move |_: usize| {
                 $(let $arg = $arg.clone(); )*
-                async move $body
-                .boxed()
+                $async_fn($($arg),*).boxed()
             }
         }
     };
@@ -41,19 +35,19 @@ macro_rules! define_operation {
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    // Total number of tasks (API calls) to dispatch
+    /// Total number of tasks (API calls) to dispatch
     #[arg(short, long, default_value_t = 100)]
     num_tasks: usize,
 
-    // Interval between dispatched tasks, in milliseconds
+    /// Interval between dispatched tasks, in milliseconds
     #[arg(short, long, default_value_t = 10)]
     interval: u64,
 
-    // Timeout for each individual task, in seconds
+    /// Timeout for each individual task, in seconds
     #[arg(short, long, default_value_t = 65)]
     timeout: u64,
 
-    // Add a custom HTTP header, e.g., 'X-Custom-Header:value'
+    /// Add a custom HTTP header, e.g., 'X-Custom-Header:value'
     #[arg(short = 'H', long = "header")]
     headers: Vec<HeaderPair>,
 }
@@ -273,40 +267,34 @@ fn new_iceberg_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> 
     Arc::new(RestCatalog::new(config))
 }
 
-define_operation!(
-    iceberg_list_namespaces,
-    (catalog: Arc<RestCatalog>, parent: Option<Arc<NamespaceIdent>>),
-    usize, iceberg::Error,
-    {
-        let list = catalog.list_namespaces(parent.as_deref()).await?;
-        Ok(list.len())
-    }
-);
+async fn iceberg_list_namespaces(
+    catalog: Arc<RestCatalog>,
+    parent: Option<Arc<NamespaceIdent>>,
+) -> Result<usize, iceberg::Error> {
+    let list = catalog.list_namespaces(parent.as_deref()).await?;
+    Ok(list.len())
+}
 
-define_operation!(
-    iceberg_list_tables,
-    (catalog: Arc<RestCatalog>, namespace: Arc<NamespaceIdent>),
-    Vec<String>, iceberg::Error,
-    {
-        let tables = catalog.list_tables(&namespace).await?;
-        Ok(tables.into_iter().map(|t| t.name).collect())
-    }
-);
+async fn iceberg_list_tables(
+    catalog: Arc<RestCatalog>,
+    namespace: Arc<NamespaceIdent>,
+) -> Result<Vec<String>, iceberg::Error> {
+    let tables = catalog.list_tables(&namespace).await?;
+    Ok(tables.into_iter().map(|t| t.name).collect())
+}
 
-define_operation!(
-    iceberg_load_table,
-    (catalog: Arc<RestCatalog>, table_ident: Arc<TableIdent>),
-    Option<u64>, iceberg::Error,
-    {
-        let table = catalog.load_table(&*table_ident).await?;
-        let result = table
-            .metadata()
-            .current_snapshot()
-            .and_then(|s| s.summary().additional_properties.get("total-files-size"))
-            .and_then(|v| v.parse().ok());
-        Ok(result)
-    }
-);
+async fn iceberg_load_table(
+    catalog: Arc<RestCatalog>,
+    table_ident: Arc<TableIdent>,
+) -> Result<Option<u64>, iceberg::Error> {
+    let table = catalog.load_table(&*table_ident).await?;
+    let result = table
+        .metadata()
+        .current_snapshot()
+        .and_then(|s| s.summary().additional_properties.get("total-files-size"))
+        .and_then(|v| v.parse().ok());
+    Ok(result)
+}
 
 #[tokio::main]
 async fn main() {
@@ -314,14 +302,15 @@ async fn main() {
     let args = Args::parse();
     let catalog = new_iceberg_catalog(REST_URI, args.headers);
 
-    let dna_ns = Arc::new(NamespaceIdent::new("dna".into()));
-    let operation1 = iceberg_list_namespaces(Arc::clone(&catalog), Some(dna_ns.clone()));
-    let operation2 = iceberg_list_tables(Arc::clone(&catalog), dna_ns.clone());
-    let census_table = Arc::new(TableIdent::new(
-        dna_ns.as_ref().clone(),
+    let ns_ident = Arc::new(NamespaceIdent::new("dna".into()));
+    let ns_ident_opt = Some(ns_ident.clone());
+    let table_ident = Arc::new(TableIdent::new(
+        ns_ident.as_ref().clone(),
         "census_inverted".into(),
     ));
-    let operation3 = iceberg_load_table(Arc::clone(&catalog), census_table.clone());
+    let operation1 = make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt));
+    let operation2 = make_op!(iceberg_list_tables, (catalog, ns_ident));
+    let operation3 = make_op!(iceberg_load_table, (catalog, table_ident));
 
     let (tx, rx) = mpsc::channel(args.num_tasks);
     let measurements = tokio::spawn(process_results(rx, args.num_tasks));
