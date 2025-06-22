@@ -1,7 +1,7 @@
 use clap::Parser;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::future::join_all;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogConfig};
 use std::collections::HashMap;
@@ -9,10 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Duration, Instant, timeout};
 
 /// Builds an OperationFn closure from an async fn.
 /// - `$async_fn`: the async fn to call.
@@ -24,7 +21,7 @@ macro_rules! make_op {
     ) => {
         {
             $(let $arg = $arg.clone(); )*
-            move |_: usize| {
+            move || {
                 $(let $arg = $arg.clone(); )*
                 $async_fn($($arg),*).boxed()
             }
@@ -44,7 +41,7 @@ struct Args {
     interval: u64,
 
     /// Timeout for each individual task, in seconds
-    #[arg(short, long, default_value_t = 65)]
+    #[arg(short, long, default_value_t = 70)]
     timeout: u64,
 
     /// Add a custom HTTP header, e.g., 'X-Custom-Header:value'
@@ -103,154 +100,123 @@ pub enum TaskError<E> {
     Service(usize, E),
 }
 
-type TaskResult<T, E> = Result<Measurement<T>, TaskError<E>>;
 type Operation<T, E> = BoxFuture<'static, Result<T, E>>;
-type Task<T, E> = BoxFuture<'static, TaskResult<T, E>>;
-
-pub trait OperationFn<T, E>: Fn(usize) -> Operation<T, E> + Send + Sync + 'static {}
-impl<T, E, F> OperationFn<T, E> for F where F: Fn(usize) -> Operation<T, E> + Send + Sync + 'static {}
+pub trait OperationFn<T, E>: Fn() -> Operation<T, E> + Send + Sync + 'static {}
+impl<T, E, F> OperationFn<T, E> for F where F: Fn() -> Operation<T, E> + Send + Sync + 'static {}
 
 async fn dispatch_tasks<T, E, F>(
     num_tasks: usize,
-    interval_between_tasks: Duration,
+    task_interval: Duration,
     task_timeout: Duration,
     operation_fn: F,
-    tx: mpsc::Sender<Task<T, E>>,
-) where
+) -> Vec<Measurement<T>>
+where
     T: fmt::Debug + Send + 'static,
     E: fmt::Debug + Send + 'static,
     F: OperationFn<T, E>,
 {
-    let rps = 1000.0 / interval_between_tasks.as_millis() as f64;
+    let rps = 1000.0 / task_interval.as_millis() as f64;
     println!(
         "\n--- Dispatching {} tasks with {:?} interval ({:.1} RPS) and {:?} timeout ---",
-        num_tasks, interval_between_tasks, rps, task_timeout
+        num_tasks, task_interval, rps, task_timeout
     );
-
+    let mut measurements = Vec::with_capacity(num_tasks);
+    let mut handles = Vec::with_capacity(num_tasks);
     for id in 1..=num_tasks {
-        let operation_fut = operation_fn(id);
-
-        let task_for_channel = async move {
+        let operation_fut = operation_fn();
+        let handle = tokio::spawn(async move {
             let start = Instant::now();
             let timed_fut = timeout(task_timeout, operation_fut).await;
             let duration = start.elapsed();
+            match &timed_fut {
+                Ok(Ok(val)) => {
+                    println!(
+                        "[SUCCESS] Request: {:>5}\tLatency: {:>8.2?}\tResult: {:?}",
+                        id, duration, val
+                    );
+                }
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "[ERROR]   Request: {:>5}\tLatency: {:>8.2?}\tError:  {:?}",
+                        id, duration, e
+                    );
+                }
+                Err(_) => {
+                    eprintln!("[TIMEOUT] Request: {:>5}\tTimeout: {:>8.2?}", id, duration);
+                }
+            }
 
-            match timed_fut {
-                Ok(Ok(result)) => Ok(Measurement {
+            let result = match timed_fut {
+                Ok(Ok(val)) => Ok(Measurement {
                     id,
                     duration,
-                    result,
+                    result: val,
                 }),
-                Ok(Err(service_error)) => Err(TaskError::Service(id, service_error)),
+                Ok(Err(e)) => Err(TaskError::Service(id, e)),
                 Err(_) => Err(TaskError::Timeout(id)),
-            }
-        };
+            };
+            result
+        });
+        handles.push(handle);
 
-        let boxed_task: Task<T, E> = Box::pin(task_for_channel);
-        if tx.send(boxed_task).await.is_err() {
-            eprintln!("Error: results processor shut down unexpectedly.");
-            break;
-        }
-        tokio::time::sleep(interval_between_tasks).await;
-    }
-}
-
-async fn process_results<T, E>(
-    mut rx: mpsc::Receiver<Task<T, E>>,
-    total_tasks: usize,
-) -> Vec<Measurement<T>>
-where
-    T: fmt::Debug,
-    E: fmt::Debug,
-{
-    let mut tasks = FuturesUnordered::new();
-    let mut successful_measurements = Vec::new();
-    let mut tasks_remaining = total_tasks;
-
-    println!("\n--- Live test results ---");
-
-    loop {
-        tokio::select! {
-            Some(task) = rx.recv() => tasks.push(task),
-
-            Some(result) = tasks.next() => {
-                tasks_remaining -= 1;
-                match result {
-                    Ok(measurement) => {
-                        println!(
-                            "[SUCCESS] Request: {:>5}\tLatency: {:>8.2?}\tResult: {:?}\tRemaining: {:>5}",
-                            measurement.id, measurement.duration, measurement.result, tasks_remaining
-                        );
-                        successful_measurements.push(measurement);
-                    }
-                    Err(TaskError::Service(id, e)) => {
-                        println!(
-                            "[ERROR]   Request: {:>5}\tRemaining: {:>5}\tError: {:?}",
-                            id, tasks_remaining, e
-                        );
-                    }
-                    Err(TaskError::Timeout(id)) => {
-                        println!(
-                            "[TIMEOUT] Request: {:>5}\tRemaining: {:>5}",
-                            id, tasks_remaining
-                        );
-                    }
-                }
-            },
-            else => break,
+        if !task_interval.is_zero() {
+            tokio::time::sleep(task_interval).await;
         }
     }
-    println!("--- {} tasks are done ---", total_tasks);
-    successful_measurements
+
+    for join_res in join_all(handles).await {
+        match join_res.expect("child panicked") {
+            Ok(meas) => measurements.push(meas),
+            Err(_) => {}
+        }
+    }
+    measurements
 }
 
-async fn report_final_statistics<T>(
-    processor_handle: JoinHandle<Vec<Measurement<T>>>,
+fn report_final_statistics<T>(
+    measurements: Vec<Measurement<T>>,
     total_tasks: usize,
+    task_interval: Duration,
 ) where
     T: fmt::Debug,
 {
-    match processor_handle.await {
-        Ok(measurements) => {
-            if !measurements.is_empty() {
-                let success_ratio = measurements.len() as f64 / total_tasks as f64;
-                println!(
-                    "\n--- Final statistics for {} successful calls ({:.2}%) ---",
-                    measurements.len(),
-                    success_ratio * 100.0
-                );
+    if !measurements.is_empty() {
+        let success_ratio = measurements.len() as f64 / total_tasks as f64;
+        let rps = 1000.0 / task_interval.as_millis() as f64;
+        println!(
+            "\n--- Final statistics for {} successful calls ({:.2}%) at {:.1} RPS ---",
+            measurements.len(),
+            success_ratio * 100.0,
+            rps
+        );
 
-                let mut latencies: Vec<Duration> =
-                    measurements.iter().map(|m| m.duration).collect();
-                latencies.sort();
+        let mut latencies: Vec<Duration> = measurements.iter().map(|m| m.duration).collect();
+        latencies.sort();
 
-                let min_latency = latencies.first().unwrap();
-                let max_latency = latencies.last().unwrap();
-                let total_latency_sum: Duration = latencies.iter().sum();
-                let avg_latency = total_latency_sum / latencies.len() as u32;
+        let min_latency = latencies.first().unwrap();
+        let max_latency = latencies.last().unwrap();
+        let total_latency_sum: Duration = latencies.iter().sum();
+        let avg_latency = total_latency_sum / latencies.len() as u32;
 
-                let p99_position = 0.99 * (latencies.len() - 1) as f64;
-                let p99_latency = if p99_position.fract() == 0.0 {
-                    latencies[p99_position as usize]
-                } else {
-                    let lower_index = p99_position.floor() as usize;
-                    let upper_index = p99_position.ceil() as usize;
-                    let weight = p99_position.fract();
-                    let lower_val = latencies[lower_index].as_nanos() as f64;
-                    let upper_val = latencies[upper_index].as_nanos() as f64;
-                    let interpolated_nanos = lower_val + weight * (upper_val - lower_val);
-                    Duration::from_nanos(interpolated_nanos as u64)
-                };
+        let p99_position = 0.99 * (latencies.len() - 1) as f64;
+        let p99_latency = if p99_position.fract() == 0.0 {
+            latencies[p99_position as usize]
+        } else {
+            let lower_index = p99_position.floor() as usize;
+            let upper_index = p99_position.ceil() as usize;
+            let weight = p99_position.fract();
+            let lower_val = latencies[lower_index].as_nanos() as f64;
+            let upper_val = latencies[upper_index].as_nanos() as f64;
+            let interpolated_nanos = lower_val + weight * (upper_val - lower_val);
+            Duration::from_nanos(interpolated_nanos as u64)
+        };
 
-                println!("  Min Latency: {:?}", min_latency);
-                println!("  Avg Latency: {:?}", avg_latency);
-                println!("  P99 Latency: {:?}", p99_latency);
-                println!("  Max Latency: {:?}", max_latency);
-            } else {
-                println!("\nNo calls succeeded, no final statistics to display.");
-            }
-        }
-        Err(e) => eprintln!("Processor task panicked: {}", e),
+        println!("  Min Latency: {:?}", min_latency);
+        println!("  Avg Latency: {:?}", avg_latency);
+        println!("  P99 Latency: {:?}", p99_latency);
+        println!("  Max Latency: {:?}", max_latency);
+    } else {
+        println!("\nNo calls succeeded, no final statistics to display.");
     }
 }
 
@@ -303,29 +269,20 @@ async fn main() {
     let catalog = new_iceberg_catalog(REST_URI, args.headers);
 
     let ns_ident = Arc::new(NamespaceIdent::new("dna".into()));
-    let ns_ident_opt = Some(ns_ident.clone());
+    let ns_ident_opt = None; // Some(ns_ident.clone());
     let table_ident = Arc::new(TableIdent::new(
         ns_ident.as_ref().clone(),
         "census_inverted".into(),
     ));
-    let operation1 = make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt));
+    let _operation1 = make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt));
     let operation2 = make_op!(iceberg_list_tables, (catalog, ns_ident));
-    let operation3 = make_op!(iceberg_load_table, (catalog, table_ident));
-
-    let (tx, rx) = mpsc::channel(args.num_tasks);
-    let measurements = tokio::spawn(process_results(rx, args.num_tasks));
+    let _operation3 = make_op!(iceberg_load_table, (catalog, table_ident));
 
     let dispatch_interval = Duration::from_millis(args.interval);
     let task_timeout = Duration::from_secs(args.timeout);
 
-    dispatch_tasks(
-        args.num_tasks,
-        dispatch_interval,
-        task_timeout,
-        operation3,
-        tx,
-    )
-    .await;
+    let measurements =
+        dispatch_tasks(args.num_tasks, dispatch_interval, task_timeout, operation2).await;
 
-    report_final_statistics(measurements, args.num_tasks).await;
+    report_final_statistics(measurements, args.num_tasks, dispatch_interval);
 }
