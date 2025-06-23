@@ -278,31 +278,26 @@ async fn main() {
     let catalog = new_iceberg_catalog(REST_URI, args.headers);
 
     let ns_ident = Arc::new(NamespaceIdent::new("dna".into()));
-    let ns_ident_opt = None; // Some(ns_ident.clone());
+    let ns_ident_opt: Option<Arc<NamespaceIdent>> = None; // Some(ns_ident.clone());
     let table_ident = Arc::new(TableIdent::new(
         ns_ident.as_ref().clone(),
         "census_inverted".into(),
     ));
-    let _operation1 = make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt));
-    let _operation2 = make_op!(iceberg_list_tables, (catalog, ns_ident));
-    let operation = make_op!(iceberg_load_table, (catalog, table_ident));
 
-    let dispatch_interval = Duration::from_millis(args.interval);
+    let operation =
+        // make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt)));
+        // make_op!(iceberg_load_table, (catalog, table_ident));
+        make_op!(iceberg_list_tables, (catalog, ns_ident));
+
+    let task_interval = Duration::from_millis(args.interval);
     let task_timeout = Duration::from_secs(args.timeout);
 
     let (tx, rx) = mpsc::channel(args.num_tasks);
     let reporter = tokio::spawn(report_task_results(rx, args.num_tasks));
 
-    dispatch_tasks(
-        args.num_tasks,
-        dispatch_interval,
-        task_timeout,
-        operation,
-        tx,
-    )
-    .await;
+    dispatch_tasks(args.num_tasks, task_interval, task_timeout, operation, tx).await;
 
     let measurements = reporter.await.expect("reporter panicked");
     println!("--- {} tasks are done ---", args.num_tasks);
-    report_final_statistics(measurements, args.num_tasks, dispatch_interval);
+    report_final_statistics(measurements, args.num_tasks, task_interval);
 }
