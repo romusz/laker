@@ -1,7 +1,6 @@
 use clap::Parser;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::future::join_all;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogConfig};
 use std::collections::HashMap;
@@ -9,6 +8,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, timeout};
 
 /// Builds an OperationFn closure from an async fn.
@@ -100,6 +100,7 @@ pub enum TaskError<E> {
     Service(usize, E),
 }
 
+type TaskResult<T, E> = Result<Measurement<T>, TaskError<E>>;
 type Operation<T, E> = BoxFuture<'static, Result<T, E>>;
 pub trait OperationFn<T, E>: Fn() -> Operation<T, E> + Send + Sync + 'static {}
 impl<T, E, F> OperationFn<T, E> for F where F: Fn() -> Operation<T, E> + Send + Sync + 'static {}
@@ -109,8 +110,8 @@ async fn dispatch_tasks<T, E, F>(
     task_interval: Duration,
     task_timeout: Duration,
     operation_fn: F,
-) -> Vec<Measurement<T>>
-where
+    task_result_tx: mpsc::Sender<TaskResult<T, E>>,
+) where
     T: fmt::Debug + Send + 'static,
     E: fmt::Debug + Send + 'static,
     F: OperationFn<T, E>,
@@ -120,54 +121,62 @@ where
         "\n--- Dispatching {} tasks with {:?} interval ({:.1} RPS) and {:?} timeout ---",
         num_tasks, task_interval, rps, task_timeout
     );
-    let mut measurements = Vec::with_capacity(num_tasks);
-    let mut handles = Vec::with_capacity(num_tasks);
+
     for id in 1..=num_tasks {
         let operation_fut = operation_fn();
-        let handle = tokio::spawn(async move {
+        let task_result_tx = task_result_tx.clone();
+        tokio::spawn(async move {
             let start = Instant::now();
             let timed_fut = timeout(task_timeout, operation_fut).await;
             let duration = start.elapsed();
-            match &timed_fut {
-                Ok(Ok(val)) => {
-                    println!(
-                        "[SUCCESS] Request: {:>5}\tLatency: {:>8.2?}\tResult: {:?}",
-                        id, duration, val
-                    );
-                }
-                Ok(Err(e)) => {
-                    eprintln!(
-                        "[ERROR]   Request: {:>5}\tLatency: {:>8.2?}\tError:  {:?}",
-                        id, duration, e
-                    );
-                }
-                Err(_) => {
-                    eprintln!("[TIMEOUT] Request: {:>5}\tTimeout: {:>8.2?}", id, duration);
-                }
-            }
-
             let result = match timed_fut {
                 Ok(Ok(val)) => Ok(Measurement {
                     id,
                     duration,
                     result: val,
                 }),
-                Ok(Err(e)) => Err(TaskError::Service(id, e)),
+                Ok(Err(err)) => Err(TaskError::Service(id, err)),
                 Err(_) => Err(TaskError::Timeout(id)),
             };
-            result
+            task_result_tx
+                .send(result)
+                .await
+                .expect("Failed to send a task result");
         });
-        handles.push(handle);
-
         if !task_interval.is_zero() {
             tokio::time::sleep(task_interval).await;
         }
     }
+}
 
-    for join_res in join_all(handles).await {
-        match join_res.expect("child panicked") {
-            Ok(meas) => measurements.push(meas),
-            Err(_) => {}
+async fn report_task_results<T, E>(
+    mut rx: mpsc::Receiver<TaskResult<T, E>>,
+    mut num_tasks: usize,
+) -> Vec<Measurement<T>>
+where
+    T: fmt::Debug,
+    E: fmt::Debug,
+{
+    let mut measurements = Vec::with_capacity(num_tasks);
+    while let Some(result) = rx.recv().await {
+        num_tasks -= 1;
+        match result {
+            Ok(measurement) => {
+                println!(
+                    "[SUCCESS] Request: {:>5}\tRemaining: {:>5}\tLatency: {:>8.2?}\tResult: {:?}",
+                    measurement.id, num_tasks, measurement.duration, measurement.result
+                );
+                measurements.push(measurement);
+            }
+            Err(TaskError::Service(id, error)) => {
+                eprintln!(
+                    "[ERROR]   Request: {:>5}\tRemaining: {:>5}\tError:  {:?}",
+                    id, num_tasks, error
+                );
+            }
+            Err(TaskError::Timeout(id)) => {
+                eprintln!("[TIMEOUT] Request: {:>5}\tRemaining: {:>5}", id, num_tasks);
+            }
         }
     }
     measurements
@@ -244,9 +253,9 @@ async fn iceberg_list_namespaces(
 async fn iceberg_list_tables(
     catalog: Arc<RestCatalog>,
     namespace: Arc<NamespaceIdent>,
-) -> Result<Vec<String>, iceberg::Error> {
+) -> Result<usize, iceberg::Error> {
     let tables = catalog.list_tables(&namespace).await?;
-    Ok(tables.into_iter().map(|t| t.name).collect())
+    Ok(tables.len())
 }
 
 async fn iceberg_load_table(
@@ -275,14 +284,25 @@ async fn main() {
         "census_inverted".into(),
     ));
     let _operation1 = make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt));
-    let operation2 = make_op!(iceberg_list_tables, (catalog, ns_ident));
-    let _operation3 = make_op!(iceberg_load_table, (catalog, table_ident));
+    let _operation2 = make_op!(iceberg_list_tables, (catalog, ns_ident));
+    let operation = make_op!(iceberg_load_table, (catalog, table_ident));
 
     let dispatch_interval = Duration::from_millis(args.interval);
     let task_timeout = Duration::from_secs(args.timeout);
 
-    let measurements =
-        dispatch_tasks(args.num_tasks, dispatch_interval, task_timeout, operation2).await;
+    let (tx, rx) = mpsc::channel(args.num_tasks);
+    let reporter = tokio::spawn(report_task_results(rx, args.num_tasks));
 
+    dispatch_tasks(
+        args.num_tasks,
+        dispatch_interval,
+        task_timeout,
+        operation,
+        tx,
+    )
+    .await;
+
+    let measurements = reporter.await.expect("reporter panicked");
+    println!("--- {} tasks are done ---", args.num_tasks);
     report_final_statistics(measurements, args.num_tasks, dispatch_interval);
 }
