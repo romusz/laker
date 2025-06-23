@@ -97,7 +97,7 @@ pub struct Measurement<T> {
 #[derive(Debug)]
 pub enum TaskError<E> {
     Timeout(usize),
-    Service(usize, E),
+    Service(usize, Duration, E),
 }
 
 type TaskResult<T, E> = Result<Measurement<T>, TaskError<E>>;
@@ -135,7 +135,7 @@ async fn dispatch_tasks<T, E, F>(
                     duration,
                     result: val,
                 }),
-                Ok(Err(err)) => Err(TaskError::Service(id, err)),
+                Ok(Err(err)) => Err(TaskError::Service(id, duration, err)),
                 Err(_) => Err(TaskError::Timeout(id)),
             };
             task_result_tx
@@ -168,10 +168,10 @@ where
                 );
                 measurements.push(measurement);
             }
-            Err(TaskError::Service(id, error)) => {
+            Err(TaskError::Service(id, duration, error)) => {
                 eprintln!(
-                    "[ERROR]   Request: {:>5}\tRemaining: {:>5}\tError:  {:?}",
-                    id, num_tasks, error
+                    "[ERROR]   Request: {:>5}\tRemaining: {:>5}\tLatency: {:>8.2?}\tError:  {:?}",
+                    id, num_tasks, duration, error
                 );
             }
             Err(TaskError::Timeout(id)) => {
