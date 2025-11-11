@@ -122,31 +122,37 @@ async fn dispatch_tasks<T, E, F>(
         num_tasks, task_interval, rps, task_timeout
     );
 
+    let mut spawned_count = 0;
     for id in 1..=num_tasks {
         let operation_fut = operation_fn();
         let task_result_tx = task_result_tx.clone();
         tokio::spawn(async move {
             let start = Instant::now();
-            let timed_fut = timeout(task_timeout, operation_fut).await;
-            let duration = start.elapsed();
-            let result = match timed_fut {
-                Ok(Ok(val)) => Ok(Measurement {
-                    id,
-                    duration,
-                    result: val,
-                }),
-                Ok(Err(err)) => Err(TaskError::Service(id, duration, err)),
-                Err(_) => Err(TaskError::Timeout(id)),
+            let result = match timeout(task_timeout, operation_fut).await {
+                Ok(Ok(val)) => {
+                    let duration = start.elapsed();
+                    Ok(Measurement { id, duration, result: val })
+                },
+                Ok(Err(err)) => {
+                    let duration = start.elapsed();
+                    Err(TaskError::Service(id, duration, err))
+                },
+                Err(_) => {
+                    let duration = start.elapsed();
+                    Err(TaskError::Timeout(id))
+                }
             };
-            task_result_tx
-                .send(result)
-                .await
-                .expect("Failed to send a task result");
+            
+            if let Err(send_err) = task_result_tx.send(result).await {
+                eprintln!("Failed to send result for task {}: {:?}", id, send_err);
+            }
         });
+        spawned_count += 1;
         if !task_interval.is_zero() {
             tokio::time::sleep(task_interval).await;
         }
     }
+    println!("Successfully spawned {} tasks", spawned_count);
 }
 
 async fn report_task_results<T, E>(
@@ -158,7 +164,11 @@ where
     E: fmt::Debug,
 {
     let mut measurements = Vec::with_capacity(num_tasks);
+    let initial_tasks = num_tasks;
+    let mut received_count = 0;
+    
     while let Some(result) = rx.recv().await {
+        received_count += 1;
         num_tasks -= 1;
         match result {
             Ok(measurement) => {
@@ -178,7 +188,17 @@ where
                 eprintln!("[TIMEOUT] Request: {:>5}\tRemaining: {:>5}", id, num_tasks);
             }
         }
+        
+        // Log progress every 10 results
+        if received_count % 10 == 0 {
+            println!("Reporter: received {}/{} results", received_count, initial_tasks);
+        }
+        
+        if num_tasks == 0 {
+            break;
+        }
     }
+    println!("Reporter: received {}/{} total results", received_count, initial_tasks);
     measurements
 }
 
@@ -189,7 +209,9 @@ fn report_final_statistics<T>(
 ) where
     T: fmt::Debug,
 {
+    println!("DEBUG: Entering report_final_statistics with {} measurements", measurements.len());
     if !measurements.is_empty() {
+        println!("DEBUG: Calculating success ratio...");
         let success_ratio = measurements.len() as f64 / total_tasks as f64;
         let rps = 1000.0 / task_interval.as_millis() as f64;
         println!(
@@ -199,18 +221,26 @@ fn report_final_statistics<T>(
             rps
         );
 
+        println!("DEBUG: Extracting latencies...");
         let mut latencies: Vec<Duration> = measurements.iter().map(|m| m.duration).collect();
+        println!("DEBUG: Sorting {} latencies...", latencies.len());
         latencies.sort();
+        println!("DEBUG: Latencies sorted, calculating statistics...");
 
+        println!("DEBUG: Getting min/max latencies...");
         let min_latency = latencies.first().unwrap();
         let max_latency = latencies.last().unwrap();
+        println!("DEBUG: Calculating sum and average...");
         let total_latency_sum: Duration = latencies.iter().sum();
         let avg_latency = total_latency_sum / latencies.len() as u32;
 
+        println!("DEBUG: Calculating P99...");
         let p99_position = 0.99 * (latencies.len() - 1) as f64;
         let p99_latency = if p99_position.fract() == 0.0 {
+            println!("DEBUG: P99 exact position");
             latencies[p99_position as usize]
         } else {
+            println!("DEBUG: P99 interpolation");
             let lower_index = p99_position.floor() as usize;
             let upper_index = p99_position.ceil() as usize;
             let weight = p99_position.fract();
@@ -220,13 +250,16 @@ fn report_final_statistics<T>(
             Duration::from_nanos(interpolated_nanos as u64)
         };
 
+        println!("DEBUG: Printing final results...");
         println!("  Min Latency: {:?}", min_latency);
         println!("  Avg Latency: {:?}", avg_latency);
         println!("  P99 Latency: {:?}", p99_latency);
         println!("  Max Latency: {:?}", max_latency);
+        println!("DEBUG: All prints completed");
     } else {
         println!("\nNo calls succeeded, no final statistics to display.");
     }
+    println!("DEBUG: Exiting report_final_statistics");
 }
 
 fn new_iceberg_catalog(uri: &str, headers: Vec<HeaderPair>) -> Arc<RestCatalog> {
@@ -285,9 +318,9 @@ async fn main() {
     ));
 
     let operation =
-        // make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt)));
-        // make_op!(iceberg_load_table, (catalog, table_ident));
-        make_op!(iceberg_list_tables, (catalog, ns_ident));
+        // make_op!(iceberg_list_namespaces, (catalog, ns_ident_opt));
+        // make_op!(iceberg_list_tables, (catalog, ns_ident));
+        make_op!(iceberg_load_table, (catalog, table_ident));
 
     let task_interval = Duration::from_millis(args.interval);
     let task_timeout = Duration::from_secs(args.timeout);
@@ -296,8 +329,24 @@ async fn main() {
     let reporter = tokio::spawn(report_task_results(rx, args.num_tasks));
 
     dispatch_tasks(args.num_tasks, task_interval, task_timeout, operation, tx).await;
+    println!("All tasks dispatched, waiting for results...");
 
-    let measurements = reporter.await.expect("reporter panicked");
+    // Add timeout to reporter - wait maximum of task_timeout + 30 seconds for all results
+    let reporter_timeout = task_timeout + Duration::from_secs(30);
+    let measurements = match timeout(reporter_timeout, reporter).await {
+        Ok(result) => result.expect("reporter panicked"),
+        Err(_) => {
+            eprintln!("Reporter timed out after {:?}, some tasks may still be running", reporter_timeout);
+            Vec::new()
+        }
+    };
+    println!("Reporter completed with {} measurements", measurements.len());
     println!("--- {} tasks are done ---", args.num_tasks);
+    
+    println!("Starting final statistics calculation...");
     report_final_statistics(measurements, args.num_tasks, task_interval);
+    println!("Final statistics completed, exiting...");
+    
+    // Force exit since background HTTP tasks might keep the runtime alive
+    std::process::exit(0);
 }
